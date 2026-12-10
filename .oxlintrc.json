@@ -274,7 +274,8 @@
     ".codex",
     ".devin",
     ".factory",
-    "third_party"
+    "third_party",
+    "pos-mvp"
   ],
   "options": {
     "reportUnusedDisableDirectives": "error"
