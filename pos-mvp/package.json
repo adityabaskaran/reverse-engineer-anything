@@ -1,0 +1,12 @@
+{
+  "name": "thali-pos-mvp",
+  "private": true,
+  "version": "0.1.0",
+  "description": "First-version restaurant POS demo: billing, KOT, menu, inventory and reports, with seeded demo data.",
+  "type": "commonjs",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test test/*.test.js",
+    "start": "npm run build && npx --yes serve dist"
+  }
+}
