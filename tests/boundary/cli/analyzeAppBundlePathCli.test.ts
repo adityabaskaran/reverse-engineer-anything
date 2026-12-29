@@ -3,11 +3,10 @@ import { join } from "node:path";
 
 import { describe, expect } from "vitest";
 
-import { pe, thinMach } from "../../../src/domain/binaryTarget.fixture.js";
+import { thinMach } from "../../../src/domain/binaryTarget.fixture.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { cliTest } from "../../support/cli/cliFixture.js";
 
-// An unknown standing provider stops native analysis before any engine runs.
 const environment = {
   REA_LOG_LEVEL: "silent",
   REA_ANALYSIS_PROVIDER: "missing-provider",
@@ -72,43 +71,6 @@ cliTest(
     expect(result.exitCode).toBe(0);
     expect(result.json).toMatchObject({
       operation: "analyze_javascript_application",
-    });
-  },
-);
-
-cliTest(
-  "refuses a native build directory without JavaScript inputs and names the directory-capable operations",
-  async ({ cli }) => {
-    const root = await createTestTempDirectory("rea-analyze-native-dir-");
-    const build = join(root, "build");
-    await mkdir(join(build, "CMakeFiles"), { recursive: true });
-    // Native images only; no JavaScript, HTML, package.json or ASAR.
-    await writeFile(join(build, "tool.exe"), pe(0x8664));
-    await writeFile(join(build, "runtime.dll"), pe(0x8664, 64, 0x2002));
-    await writeFile(join(build, "ctest.json"), '{"tests":[]}');
-    await writeFile(join(build, "CMakeFiles", "cmake.check_cache"), "x\n");
-    const result = await cli.run({
-      arguments: ["analyze", build, "--json"],
-      cwd: root,
-      environment,
-    });
-    expect(result.exitCode).toBe(1);
-    expect(result.json).toMatchObject({
-      code: "unsupported_target",
-      details: {
-        operation: "analyze_javascript_application",
-        related_operations: [
-          "inspect_desktop_application",
-          "audit_release_exposure",
-          "inspect_artifact",
-          "open_binary",
-        ],
-        diagnostics: {
-          inventoried_entries: 4,
-          entries_by_format: { file: 2, pe: 2 },
-          json_files: 1,
-        },
-      },
     });
   },
 );

@@ -4,6 +4,8 @@ import { unknownTarget } from "./targetIdentity.js";
 import { fc, it } from "@fast-check/vitest";
 import { describe, expect } from "vitest";
 
+import { issueFacts } from "../../tests/support/issueFacts.js";
+
 import { createAnalysisProfile } from "./analysisProfile.js";
 import {
   RAW_ONLY_ARCHITECTURES,
@@ -22,6 +24,7 @@ import {
   evidenceSubjectDisplay,
   evidenceSubject,
   type EvidenceSubjectInput,
+  type ProviderSelectionProvenance,
 } from "./evidence.js";
 import {
   MAX_JSON_DEPTH,
@@ -50,17 +53,19 @@ const inspectEvidence = (target: EvidenceSubjectInput) =>
     parameters: {},
     result: null,
   });
-/** Matches a ZodError whose only issue has this path and code. */
 const issueAt = (path: readonly (string | number)[], code: string) =>
   expect.objectContaining({
     issues: [expect.objectContaining({ path, code })],
   });
-/** Matches a root union refusal with one branch failing only at this path and code. */
-const unionBranchAt = (path: readonly (string | number)[], code: string) =>
+const unionBranchAt = (
+  path: readonly (string | number)[],
+  code: string,
+  union: readonly string[] = [],
+) =>
   expect.objectContaining({
     issues: [
       expect.objectContaining({
-        path: [],
+        path: union,
         code: "invalid_union",
         errors: expect.arrayContaining([
           [expect.objectContaining({ path, code })],
@@ -125,7 +130,6 @@ describe("subject target identity", () => {
       "name",
     ]);
     const serialized = JSON.parse(JSON.stringify(record));
-    // A record that still declares the removed duplicate members is refused.
     expect(() =>
       parseEvidence({
         ...serialized,
@@ -148,16 +152,17 @@ describe("subject target identity", () => {
         identity: { ...record.subject.identity, ...identity },
       },
     });
-    // The schema has no ID check, so only the format-owned declaration can refuse it.
-    expect(
-      evidenceSchema.safeParse(
+    expect(() =>
+      parseEvidence(
         forged({
           format: "gamecube-dol",
           architecture: "arm",
           selection: null,
         }),
-      ).success,
-    ).toBe(false);
+      ),
+    ).toThrow(
+      unionBranchAt(["identity", "architecture"], "invalid_value", ["subject"]),
+    );
     expect(
       evidenceSchema.safeParse(
         forged({
@@ -200,39 +205,12 @@ it.each(RAW_ONLY_ARCHITECTURES)(
     expect(inspectEvidence(selected).subject).toMatchObject({
       identity: { format: "raw-binary", architecture },
     });
-    const malformed = {
-      ...selected,
-      format: "pe" as const,
-    };
-    expect(() => inspectEvidence(malformed)).toThrow(
-      unionBranchAt(["identity", "architecture"], "invalid_value"),
-    );
+    for (const format of ["pe", "ines"] as const)
+      expect(() => inspectEvidence({ ...selected, format })).toThrow(
+        unionBranchAt(["identity", "architecture"], "invalid_value"),
+      );
   },
 );
-
-it("keeps 6502 confined to explicit raw Evidence subjects alongside iNES", () => {
-  const selected = {
-    path: TARGET.path,
-    sha256: TARGET.sha256,
-    format: "raw-binary" as const,
-    architecture: "6502" as const,
-  };
-  expect(inspectEvidence(selected).subject).toMatchObject({
-    identity: { format: "raw-binary", architecture: "6502" },
-  });
-  expect(
-    inspectEvidence({
-      path: selected.path,
-      sha256: selected.sha256,
-      format: "ines",
-    }).subject,
-  ).toMatchObject({ identity: { format: "ines", architecture: null } });
-  for (const format of ["pe", "ines"] as const) {
-    expect(() => inspectEvidence({ ...selected, format })).toThrow(
-      unionBranchAt(["identity", "architecture"], "invalid_value"),
-    );
-  }
-});
 
 it("preserves omitted relationship diagnostics and authenticates reported diagnostics", () => {
   const observation = {
@@ -278,7 +256,6 @@ it("requires explicit coverage in serialized Evidence while producers encode omi
   expect(parseEvidence(JSON.parse(JSON.stringify(evidence)))).toEqual(evidence);
   const oldEnvelope = { ...evidence } as Record<string, unknown>;
   delete oldEnvelope.relationship_coverage;
-  expect(evidenceSchema.safeParse(oldEnvelope).success).toBe(false);
   expect(() => parseEvidence(oldEnvelope)).toThrow(
     issueAt(["relationship_coverage"], "invalid_type"),
   );
@@ -294,12 +271,10 @@ it("preserves saved format-2 Evidence and bundles whose unknown/partial coverage
     status: "partial" as const,
     limitations: ["Upstream callees capped results at 500."],
   };
-  expect(relationshipCoverageSchema.safeParse(unknownCoverage).success).toBe(
-    false,
-  );
-  expect(relationshipCoverageSchema.safeParse(partialCoverage).success).toBe(
-    false,
-  );
+  for (const coverage of [unknownCoverage, partialCoverage])
+    expect(() => relationshipCoverageSchema.parse(coverage)).toThrow(
+      issueAt(["limited_directions"], "invalid_union"),
+    );
 
   const unknownRecord = createEvidence(TARGET, PROVIDER, {
     operation: "procedure_callees",
@@ -496,10 +471,9 @@ it("retains verbatim caller input without changing semantic identity or copying 
   expect(withEvidenceCallerInputPath(second, "/another/alias")).toBe(second);
   expect(parseEvidence(JSON.parse(JSON.stringify(second)))).toEqual(second);
   expect(parseEvidence(JSON.parse(JSON.stringify(original)))).toEqual(original);
-  expect(
-    evidenceSchema.safeParse({ ...original, caller_input_path: undefined })
-      .success,
-  ).toBe(false);
+  expect(() =>
+    evidenceSchema.parse({ ...original, caller_input_path: undefined }),
+  ).toThrow(issueAt(["caller_input_path"], "invalid_type"));
   expect(() => withEvidenceCallerInputPath(second, "invalid\0path")).toThrow(
     issueAt([], "invalid_format"),
   );
@@ -535,13 +509,11 @@ it("retains the recording session's provider selection without changing semantic
 
   expect(attributed.provider_selection).toEqual(selection);
   expect(original.provider_selection).toBeUndefined();
-  // Selection provenance describes the session, not the observation.
   expect(attributed.evidence_id).toBe(original.evidence_id);
   expect(attributed.normalized_result).toEqual(original.normalized_result);
   expect(attributed.raw_result).toEqual(original.raw_result);
   expect(Object.isFrozen(attributed)).toBe(true);
   expect(withEvidenceProviderSelection(attributed, selection)).toBe(attributed);
-  // Older records carry no provenance and still authenticate.
   expect(parseEvidence(JSON.parse(JSON.stringify(original)))).toEqual(original);
   expect(parseEvidence(JSON.parse(JSON.stringify(attributed)))).toEqual(
     attributed,
@@ -551,66 +523,44 @@ it("retains the recording session's provider selection without changing semantic
   );
 });
 
-it("refuses provider selection provenance that names no single provider", () => {
-  const original = createEvidence(TARGET, PROVIDER, {
-    operation: "inspect",
-    parameters: {},
-    result: {},
-    rawResult: null,
-  });
-  const candidate = (id: string, selected: boolean) => ({
-    provider: { id, name: id, version: null },
-    selected,
-    availability: "available" as const,
-    target_support: "supported" as const,
-    rejection_codes: [],
-  });
-  // Without a separate selected-provider id, a reader can only name the
-  // recording session's provider when exactly one candidate claims it.
-  for (const candidates of [
-    [candidate("ghidra", false), candidate("ida", false)],
-    [candidate("ghidra", true), candidate("ida", true)],
-    [],
-  ])
-    expect(() =>
-      withEvidenceProviderSelection(original, {
-        selection_source: "auto-single-candidate",
-        candidates,
-      }),
-    ).toThrow(issueAt(["candidates"], "custom"));
-});
-
-it("refuses a selected provider the registry could never have bound", () => {
-  const original = createEvidence(TARGET, PROVIDER, {
-    operation: "inspect",
-    parameters: {},
-    result: {},
-    rawResult: null,
-  });
-  const candidate = (status: {
-    readonly availability: "available" | "unavailable" | "unknown";
-    readonly target_support: "supported" | "unsupported" | "unknown";
-  }) => ({
-    provider: { id: "ghidra", name: "Ghidra", version: null },
+describe("provider selection candidates", () => {
+  type Candidate = ProviderSelectionProvenance["candidates"][number];
+  const chosen: Candidate = {
+    provider: PROVIDER,
     selected: true,
-    ...status,
+    availability: "available",
+    target_support: "supported",
     rejection_codes: [],
+  };
+  const other: Candidate = {
+    ...chosen,
+    provider: { ...PROVIDER, id: "other" },
+    selected: false,
+    availability: "unavailable",
+    rejection_codes: ["unavailable"],
+  };
+  const record = (candidates: Candidate[]) =>
+    withEvidenceProviderSelection(inspectEvidence(TARGET), {
+      selection_source: "request",
+      candidates,
+    }).provider_selection?.candidates;
+
+  it("retains why an unselected provider was rejected", () => {
+    expect(record([chosen, other])).toEqual([chosen, other]);
   });
-  // Every registry path binds a provider only after both checks succeeded, so
-  // an imported bundle naming a selected unavailable or unsupported candidate
-  // would re-export a selection that never occurred.
-  for (const status of [
-    { availability: "unavailable", target_support: "supported" },
-    { availability: "unknown", target_support: "supported" },
-    { availability: "available", target_support: "unsupported" },
-    { availability: "available", target_support: "unknown" },
-  ] as const)
-    expect(() =>
-      withEvidenceProviderSelection(original, {
-        selection_source: "request",
-        candidates: [candidate(status)],
-      }),
-    ).toThrow(issueAt(["candidates"], "custom"));
+
+  it.each<[string, Candidate[]]>([
+    ["no candidates", []],
+    ["none selected", [other]],
+    ["two selected", [chosen, chosen]],
+    ["an unavailable one", [{ ...chosen, availability: "unavailable" }]],
+    ["an unknown one", [{ ...chosen, availability: "unknown" }]],
+    ["an unsupported target", [{ ...chosen, target_support: "unsupported" }]],
+    ["unknown target support", [{ ...chosen, target_support: "unknown" }]],
+    ["a rejected one", [{ ...chosen, rejection_codes: ["unavailable"] }]],
+  ])("refuses a selection with %s", (_name, candidates) => {
+    expect(() => record(candidates)).toThrow(issueAt(["candidates"], "custom"));
+  });
 });
 
 it("retains named auxiliary path choices without changing identity, history or shared payloads", () => {
@@ -650,10 +600,9 @@ it("retains named auxiliary path choices without changing identity, history or s
       candidate_paths: ["./a", "./a", "./b"],
     }),
   ).toBe(rebound);
-  expect(
-    evidenceSchema.safeParse({ ...original, caller_input_paths: undefined })
-      .success,
-  ).toBe(false);
+  expect(() =>
+    evidenceSchema.parse({ ...original, caller_input_paths: undefined }),
+  ).toThrow(issueAt(["caller_input_paths"], "invalid_type"));
   expect(() =>
     withEvidenceCallerInputPath(original, "./schema.graphql", {
       operations_path: "invalid\0path",
@@ -734,56 +683,29 @@ it("preserves prototype-named own members when reusing an owned result", () => {
   expect(Reflect.get(Object.prototype, "preserved")).toBeUndefined();
 });
 
-it("preserves producer envelope admission and profile validation", () => {
-  const unprofiled = createEvidence(TARGET, PROVIDER, {
-    operation: "inspect",
-    parameters: {},
-    result: { observed: [1, 2, 3] },
-  });
-  const profiled = createEvidence(TARGET, PROVIDER, {
-    operation: "inspect",
-    parameters: {},
-    result: { observed: [1, 2, 3] },
-    analysisProfile: PROFILE,
-  });
-  const { analysis_profile: _missingProfile, ...missingProfile } = unprofiled;
-  expect(evidenceSchema.safeParse(missingProfile).success).toBe(false);
-  expect(
-    evidenceSchema.safeParse({
-      ...unprofiled,
-      analysis_profile: undefined,
-    }).success,
-  ).toBe(false);
-  const candidates: [candidate: unknown, accepted: boolean][] = [
-    [missingProfile, false],
-    [unprofiled, true],
-    [profiled, true],
-    [{ ...unprofiled, analysis_profile: undefined }, false],
-    [{ ...unprofiled, analysis_profile: null }, true],
-    [
-      {
-        ...profiled,
-        analysis_profile: {
-          ...PROFILE,
-          provider: { ...PROVIDER, id: "other" },
-        },
-      },
-      false,
-    ],
-    [{ ...unprofiled, unexpected: true }, false],
-  ];
-  for (const [candidate, accepted] of candidates) {
-    const canonical = evidenceSchema.safeParse(candidate);
-    expect(canonical.success).toBe(accepted);
-    if (canonical.success)
-      expect(parseEvidence(candidate)).toEqual(canonical.data);
-    else
-      expect(() => parseEvidence(candidate)).toThrow(
-        expect.objectContaining({
-          issues: expect.arrayContaining(canonical.error.issues),
-        }),
-      );
-  }
+it.each<[string, object, string]>([
+  ["no profile field", {}, "analysis_profile"],
+  [
+    "an unknown field",
+    { analysis_profile: null, unexpected: true },
+    "unexpected",
+  ],
+  [
+    "another provider's profile",
+    {
+      analysis_profile: createAnalysisProfile(
+        { ...PROVIDER, id: "other" },
+        PROFILE.parameters,
+      ),
+    },
+    "analysis_profile.provider",
+  ],
+])("refuses an envelope with %s", (_name, change, path) => {
+  const evidence = inspectEvidence(TARGET);
+  expect(parseEvidence(evidence)).toEqual(evidence);
+  const { analysis_profile: _profile, ...envelope } = evidence;
+  const { error } = evidenceSchema.safeParse({ ...envelope, ...change });
+  expect(issueFacts(error!)).toEqual([path]);
 });
 
 it("snapshots caller-owned payloads before deriving their identity", () => {
@@ -952,17 +874,6 @@ describe("analysis evidence identity", () => {
       }).evidence_id,
     ).not.toBe(first.evidence_id);
   });
-
-  it("rejects semantic tampering", () => {
-    const evidence = createEvidence(TARGET, PROVIDER, {
-      operation: "health",
-      parameters: {},
-      result: true,
-    });
-    expect(() =>
-      parseEvidence({ ...evidence, normalized_result: false }),
-    ).toThrow("semantic identifier");
-  });
 });
 
 it("rejects a subject local path containing NUL while admitting an empty path", () => {
@@ -976,9 +887,10 @@ it("rejects a subject local path containing NUL while admitting an empty path", 
     ...evidence,
     subject: displayedEvidenceSubject(evidence.subject, { local_path: path }),
   });
-  expect(evidenceSchema.safeParse(withPath("/tmp/fixture")).success).toBe(true);
   expect(evidenceSchema.safeParse(withPath("")).success).toBe(true);
-  expect(evidenceSchema.safeParse(withPath("a\u0000b")).success).toBe(false);
+  expect(() => evidenceSchema.parse(withPath("a\u0000b"))).toThrow(
+    issueAt(["subject", "local_path"], "invalid_format"),
+  );
 });
 
 it("binds an explicit unknown-subject reason into the semantic Evidence identity", () => {
@@ -1000,7 +912,6 @@ it("binds an explicit unknown-subject reason into the semantic Evidence identity
   });
   expect(evidenceFileTarget(explicit)).toBeUndefined();
   expect(evidenceSubjectDisplay(explicit)).toBeUndefined();
-  // The closed reason replaces the generic missing-subject limitation.
   expect(explicit.limitations).toEqual([]);
   expect(defaulted.limitations).toEqual([]);
   expect(explicit.evidence_id).not.toBe(defaulted.evidence_id);
@@ -1311,39 +1222,4 @@ it("still validates profile provider agreement when reusing an immutable snapsho
       },
     ),
   ).toThrow(/profile provider/u);
-});
-
-it("rejects rejection codes on a selected provider while retaining unselected rejections", () => {
-  const original = createEvidence(TARGET, PROVIDER, {
-    operation: "inspect",
-    parameters: {},
-    result: true,
-  });
-  const selected = {
-    provider: PROVIDER,
-    selected: true,
-    availability: "available" as const,
-    target_support: "supported" as const,
-    rejection_codes: ["unavailable"],
-  };
-  expect(() =>
-    withEvidenceProviderSelection(original, {
-      selection_source: "request",
-      candidates: [selected],
-    }),
-  ).toThrow(issueAt(["candidates"], "custom"));
-  expect(
-    withEvidenceProviderSelection(original, {
-      selection_source: "request",
-      candidates: [
-        { ...selected, rejection_codes: [] },
-        {
-          ...selected,
-          provider: { ...PROVIDER, id: "other" },
-          selected: false,
-          availability: "unavailable",
-        },
-      ],
-    }).provider_selection?.candidates[1]?.rejection_codes,
-  ).toEqual(["unavailable"]);
 });

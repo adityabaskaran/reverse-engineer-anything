@@ -1,9 +1,11 @@
+import { createDeferred } from "../fixtures/deferred.js";
 import { spawnFailure } from "../support/process/spawnFailure.js";
 import { stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { expect, it } from "vitest";
 
+import { projectAnalysisError } from "../../src/domain/analysisErrorProjection.js";
 import { TestReverseEngineeringService } from "../support/reverseEngineeringService.js";
 import {
   ownedFailure,
@@ -25,10 +27,7 @@ it.each([
       operation: "file_headers" as const,
       ...(budget === undefined ? {} : { max_output_bytes: budget }),
     };
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const gate = createDeferred<void>();
     let calls = 0;
     let mode: "success" | "failure" | "timeout" = "success";
     const service = new TestReverseEngineeringService({
@@ -36,7 +35,7 @@ it.each([
         calls += 1;
         if (mode === "failure") throw spawnFailure("ENOENT", spawn.command);
         if (mode === "timeout") throw ownedFailure("timeout", null);
-        await gate;
+        await gate.promise;
         return ownedOutput();
       },
     });
@@ -53,19 +52,28 @@ it.each([
         ok: false,
         error: { _tag: "AnalysisCancelledError" },
       });
-      await expect(service.inspectWithObjdump(input)).resolves.toMatchObject({
-        ok: false,
-        error: {
-          _tag: "AnalysisResourceConstraintError",
-          resource: "transport",
-          reportedLimits: {
-            max_concurrent_operations: 8,
-            active_operations: capacity,
-            max_active_capture_bytes: 134217728,
-          },
+      const refused = await service.inspectWithObjdump(input);
+      if (refused.ok) throw new Error("Expected capture capacity refusal");
+      expect(refused.error).toMatchObject({
+        _tag: "AnalysisResourceConstraintError",
+        resource: "transport",
+        retryable: true,
+        recovery: expect.objectContaining({ measuredExhaustion: true }),
+        reportedLimits: {
+          max_concurrent_operations: 8,
+          active_operations: capacity,
+          max_active_capture_bytes: 134217728,
         },
       });
-      release();
+      const projected = projectAnalysisError(refused.error);
+      expect(projected).toMatchObject({
+        code: "resource_constraint",
+        retryable: true,
+        details: { operation: "inspect_with_objdump", resource: "transport" },
+      });
+      expect(projected.details).not.toHaveProperty("limit");
+      expect(projected.details).not.toHaveProperty("refusal");
+      gate.resolve();
       const results = await Promise.all(active);
       expect(results.every((result) => result.ok)).toBe(true);
       expect(calls).toBe(capacity);
@@ -100,7 +108,7 @@ it.each([
         ok: true,
       });
     } finally {
-      release();
+      gate.resolve();
       await service.close();
     }
   },
@@ -112,18 +120,14 @@ it("gives a call's place back at its deadline while a file stat it gave up on ha
     join(directory, `fixture-${String(index)}.bin`),
   );
   await Promise.all(paths.map((path) => writeFile(path, "fixture")));
-  let answer!: () => void;
-  const answered = new Promise<void>((resolve) => {
-    answer = resolve;
-  });
+  const answered = createDeferred<void>();
   let stalling = true;
-  // As an unresponsive mount, the stat holds each file until the test answers it.
   const held: Promise<unknown>[] = [];
   const service = new TestReverseEngineeringService({
     run: async () => ({ stdout: "", stderr: "" }),
     stat: (path) => {
       if (!stalling) return stat(path);
-      const work = answered.then(() => stat(path));
+      const work = answered.promise.then(() => stat(path));
       held.push(work);
       return work;
     },
@@ -140,7 +144,6 @@ it("gives a call's place back at its deadline while a file stat it gave up on ha
         ok: false,
         error: { _tag: "AnalysisTimeoutError" },
       });
-    // The stalled stats still run, but none of the eight calls keeps its place.
     stalling = false;
     await expect(
       service.inspectWithObjdump({
@@ -149,7 +152,7 @@ it("gives a call's place back at its deadline while a file stat it gave up on ha
       }),
     ).resolves.toMatchObject({ ok: true });
   } finally {
-    answer();
+    answered.resolve();
     await Promise.allSettled(held);
     await service.close();
   }

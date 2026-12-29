@@ -23,7 +23,12 @@ import { javaScriptRouteMechanismSchema } from "../javascript/javascriptRouteFac
 import type { AnalysisViewParent } from "./analysisViewParent.js";
 import { viewParentIdentity } from "./viewParentIdentity.js";
 import { filterSet, pickFields } from "./selectViewRows.js";
-import { assertOwnedView, type AdmittedView } from "./analysisViewShape.js";
+import {
+  completeDelivery,
+  summaryDelivery,
+  assertOwnedView,
+  type AdmittedView,
+} from "./analysisViewShape.js";
 import {
   ANALYSIS_VIEW_PAGE_BYTES as PAGE_BYTES,
   analysisViewPageTooLarge,
@@ -118,23 +123,13 @@ export const javaScriptRoutesViewRequestSchema = z.discriminatedUnion(
     }),
   ],
 );
-/** Select retained delivery explicitly; complete delivery never silently drops facts. */
-export const javaScriptRoutesCompleteDeliveryShape = {
-  // Optional input participates in discriminator dispatch before its default.
-  detail: z.literal("complete").optional().default("complete"),
-  view: z.never().exactOptional(),
-};
-export const javaScriptRoutesSummaryDeliveryShape = {
-  detail: z.literal("summary"),
-  view: javaScriptRoutesViewRequestSchema.exactOptional(),
-};
-export const webRoutesSummaryDeliveryShape = {
-  detail: z.literal("summary"),
-  // Omitted, the summary view of the retained analysis is returned.
-  view: z
-    .union([javaScriptRoutesViewRequestSchema, webBundleViewRequestSchema])
-    .exactOptional(),
-};
+export const javaScriptRoutesCompleteDeliveryShape = completeDelivery();
+export const javaScriptRoutesSummaryDeliveryShape = summaryDelivery(
+  javaScriptRoutesViewRequestSchema,
+);
+export const webRoutesSummaryDeliveryShape = summaryDelivery(
+  z.union([javaScriptRoutesViewRequestSchema, webBundleViewRequestSchema]),
+);
 export const javaScriptRouteProvenanceSchema = z.strictObject({
   source_id: javaScriptRouteInventorySourceSchema.shape.id,
   occurrence_id: javaScriptRouteOccurrenceSchema.shape.id.nullable(),
@@ -297,7 +292,6 @@ const captureIdentity = z.object({
   capture: z.object({ target_url: z.string() }),
 });
 
-/** Historical projection: no source file reads, browser connection or reanalysis. */
 export const projectJavaScriptRoutesView = (
   parent: AnalysisViewParent,
   selected: AdmittedView,
@@ -422,8 +416,6 @@ export const projectJavaScriptRoutesView = (
     const rows = candidates(source, ids),
       items: Record<string, JsonValue>[] = [],
       refs = new Map<string, JavaScriptRouteInventorySource>();
-    // Count the fixed envelope once. Counter widths and status text reserve the
-    // largest representation, so growing a page never rescans earlier sources.
     let bytes = viewPageBytesWithDigest({
         ...shared,
         items: [],

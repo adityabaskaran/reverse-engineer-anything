@@ -1,3 +1,4 @@
+import { createDeferred } from "../../tests/fixtures/deferred.js";
 import { requirePermissionDenial } from "../../tests/fixtures/permissionDenial.js";
 import { createHash } from "node:crypto";
 import {
@@ -37,7 +38,6 @@ const ARM64E_X1_WITH_CAPABILITIES = 0x8000000c;
 interface FatFixtureSlice {
   readonly cpuType: number;
   readonly cpuSubtype: number;
-  /** Thin-slice byte order, independent of the container's table byte order. */
   readonly little?: boolean;
 }
 
@@ -46,7 +46,6 @@ interface Fat32Fixture {
   readonly sliceOffsets: readonly number[];
 }
 
-/** Synthesize a FAT32 container whose slices are 4096-aligned thin headers. */
 const buildFat32Container = (
   slices: readonly FatFixtureSlice[],
   options: { readonly littleEndianTable?: boolean } = {},
@@ -61,8 +60,6 @@ const buildFat32Container = (
   const sliceOffsets = slices.map((_slice, index) => unit * (index + 1));
   const lastOffset = sliceOffsets[sliceOffsets.length - 1] ?? unit;
   const container = Buffer.alloc(lastOffset + FAT32_SLICE_SIZE, 0);
-  // The magic VALUE is 0xcafebabe in the table's byte order: little-endian
-  // storage yields the FAT_CIGAM magic a big-endian reader observes.
   writeTableUInt32(container, 0, 0xcafebabe);
   writeTableUInt32(container, 4, slices.length);
   for (const [index, slice] of slices.entries()) {
@@ -96,7 +93,6 @@ const writeFixture = async (
   return path;
 };
 
-/** A universal target whose admission selected FAT entry `admittedIndex`. */
 const fat32Target = (
   path: string,
   fixture: Fat32Fixture,
@@ -207,7 +203,6 @@ it.skipIf(process.platform === "win32")(
 
 it("rejects an ELF target before attempting FAT source preparation", async () => {
   const directory = await createTestTempDirectory("rea-hopper-mips-boundary-");
-  // No file is created: format validation must precede any filesystem lookup.
   const path = join(directory, "mips.elf");
   const result = await resolveHopperMachOImage({
     path,
@@ -229,7 +224,6 @@ it("rejects an ELF target before attempting FAT source preparation", async () =>
 
 it("reads the admitted arm64e slice of an Apple-style FAT32 container", async () => {
   const directory = await createTestTempDirectory("rea-hopper-fat32-arm64e-");
-  // /bin/* system binaries: x86_64, arm64e (cpusubtype 2), arm64e.x1 (subtype 12).
   const fixture = buildFat32Container([
     { cpuType: CPU_TYPES.x86_64, cpuSubtype: 3 },
     { cpuType: CPU_TYPES.arm64, cpuSubtype: ARM64E },
@@ -249,8 +243,6 @@ it("reads the admitted arm64e slice of an Apple-style FAT32 container", async ()
   });
 });
 
-// Target admission owns slice choice (src/domain/binaryTarget.ts). Hopper
-// must analyze the slice the session's Evidence names, never rank again.
 it.each([
   {
     layout: "arm64, arm64e",
@@ -448,7 +440,6 @@ it("retains the caller reason when a FAT copy is cancelled after its final write
   if (prepared.ok) throw new Error("Cancelled FAT copy was accepted");
   expect(prepared.error._tag).toBe("HopperCancelledError");
   expect(prepared.error.cause).toBe(reason);
-  // The private session directory remains the owner of partial output.
   expect(
     Buffer.compare(
       await readFile(destination),
@@ -725,7 +716,6 @@ it("does not launch a thin selection when its admitted source changes before cop
   ).rejects.toMatchObject({
     code: "ENOENT",
   });
-  // The session directory remains the cleanup owner for partial private output.
   await expect(readdir(sessionDirectory)).resolves.toContain("image.macho");
 });
 
@@ -766,14 +756,8 @@ it("retains an owned partial thin image and exact cancellation reason after a wr
   const destination = join(sessionDirectory, "image.macho");
   const controller = new AbortController();
   const reason = { owner: "caller", request: 44 };
-  let releaseWrite: (() => void) | undefined;
-  let announceWrite: ((copiedBytes: number) => void) | undefined;
-  const writeGate = new Promise<void>((resolve) => {
-    releaseWrite = resolve;
-  });
-  const firstWrite = new Promise<number>((resolve) => {
-    announceWrite = resolve;
-  });
+  const writeGate = createDeferred<void>();
+  const firstWrite = createDeferred<number>();
   const preparing = prepareHopperMachOImage(
     path,
     target.sha256,
@@ -785,23 +769,20 @@ it("retains an owned partial thin image and exact cancellation reason after a wr
       fileSystem: hopperImageCopyFileSystem(
         destination,
         async (copiedBytes) => {
-          announceWrite?.(copiedBytes);
-          await writeGate;
+          firstWrite.resolve(copiedBytes);
+          await writeGate.promise;
         },
       ),
     },
   );
 
-  const copiedBytes = await firstWrite;
+  const copiedBytes = await firstWrite.promise;
   const partial = await readFile(destination);
   expect(partial.byteLength).toBe(copiedBytes);
   expect(copiedBytes).toBeGreaterThan(0);
   expect(copiedBytes).toBeLessThan(bytes.length);
   controller.abort(reason);
-  const finishWrite = releaseWrite;
-  if (finishWrite === undefined)
-    throw new Error("Copy barrier was not created");
-  finishWrite();
+  writeGate.resolve();
 
   const prepared = await preparing;
   if (prepared.ok) throw new Error("Cancelled partial copy was accepted");
@@ -842,7 +823,6 @@ it("validates only the selected FAT64 slice's reserved word and thin header whil
   const container = Buffer.alloc(unit * 2 + sliceSize);
   container.writeUInt32BE(0xcafebabf, 0);
   container.writeUInt32BE(entryCount, 4);
-  // Slice 0 (unselected x86_64): nonzero reserved field and corrupt thin header.
   const entry0 = 8;
   container.writeUInt32BE(CPU_TYPES.x86_64, entry0);
   container.writeUInt32BE(3, entry0 + 4);
@@ -851,7 +831,6 @@ it("validates only the selected FAT64 slice's reserved word and thin header whil
   container.writeUInt32BE(12, entry0 + 24);
   container.writeUInt32BE(0xdeadbeef, entry0 + 28);
   container.fill(0xff, unit, unit + 12);
-  // Slice 1 (selected arm64): valid reserved=0 and valid thin header.
   const entry1 = 8 + 32;
   const arm64Offset = unit * 2;
   container.writeUInt32BE(CPU_TYPES.arm64, entry1);
@@ -884,7 +863,6 @@ it("validates only the selected FAT64 slice's reserved word and thin header whil
     cpu_subtype: ARM64E,
   });
 
-  // Nonzero reserved on the SELECTED slice must still fail closed.
   const badSelectedReserved = Buffer.from(container);
   badSelectedReserved.writeUInt32BE(1, entry1 + 28);
   await writeFile(path, badSelectedReserved);
@@ -896,7 +874,6 @@ it("validates only the selected FAT64 slice's reserved word and thin header whil
     },
   });
 
-  // Overlapping slices must still fail closed.
   const overlapping = Buffer.from(container);
   overlapping.writeBigUInt64BE(BigInt(unit + sliceSize), entry0 + 16);
   overlapping.writeBigUInt64BE(BigInt(unit + 32), entry1 + 8);

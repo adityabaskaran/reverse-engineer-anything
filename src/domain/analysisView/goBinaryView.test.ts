@@ -1,4 +1,5 @@
 import { freezeOwnedJsonTreeSnapshot } from "../immutableJson.js";
+import { ANALYSIS_VIEW_PAGE_BYTES } from "./analysisViewErrors.js";
 import {
   changedEvidenceSubject,
   fileIdentity,
@@ -207,6 +208,31 @@ const indexedReport: GoBinary = {
 };
 
 const selectedNames = indexedNames.filter((name) => name.startsWith("keep-"));
+
+it("preserves uncertainty when older Go Evidence omits the truncation reason", () => {
+  const literals = indexedReport.string_literals;
+  if (literals === undefined) throw new Error("Expected string literals");
+  const result = projectAnalysisView(
+    {
+      ...parent(),
+      normalizedResult: {
+        ...indexedReport,
+        string_literals: { ...literals, truncated: true },
+      },
+    },
+    { kind: "summary" },
+  );
+  expect(result).toMatchObject({
+    ok: true,
+    value: {
+      source_coverage: { string_literals: "truncated" },
+      unknowns: expect.arrayContaining([
+        "Go string literals were truncated. The retained Evidence does not record which limits were reached.",
+      ]),
+    },
+  });
+});
+
 it.each([
   { collection: "dependencies", paths: selectedNames },
   { collection: "settings", keys: selectedNames },
@@ -259,6 +285,49 @@ it.each([
       total: 5,
       next_offset: 4,
       exhausted: false,
+    });
+  },
+);
+
+it("reports missing Go build information as unavailable", () => {
+  const result = projectAnalysisView(parent(), {
+    kind: "go",
+    collection: "dependencies",
+    offset: 0,
+    limit: 10,
+  });
+  expect(result).toMatchObject({
+    ok: true,
+    value: { kind: "go", coverage: { status: "unavailable" } },
+  });
+});
+
+it.each(["unavailable", "no-match", "single-match"] as const)(
+  "refuses Go pages when echoed filters exceed the byte budget: %s",
+  (scenario) => {
+    const oversized = "x".repeat(1_100_000);
+    const info =
+      scenario === "unavailable"
+        ? null
+        : buildInfo([scenario === "single-match" ? oversized : "other"]);
+    const result = projectAnalysisView(
+      { ...parent(), normalizedResult: { ...report, build_info: info } },
+      {
+        kind: "go",
+        collection: "dependencies",
+        paths: [oversized],
+        offset: 0,
+        limit: 1,
+      },
+    );
+    if (result.ok) throw new Error("Expected an oversized Go page error");
+    expect(result.error).toMatchObject({
+      _tag: "AnalysisResourceConstraintError",
+      reportedLimits: {
+        parent_evidence_id: parent().evidenceId,
+        collection: "dependencies",
+        limit_bytes: ANALYSIS_VIEW_PAGE_BYTES,
+      },
     });
   },
 );

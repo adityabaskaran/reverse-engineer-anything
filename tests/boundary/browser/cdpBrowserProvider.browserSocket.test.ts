@@ -1,3 +1,4 @@
+import { listenOnLoopback } from "../../support/listenOnLoopback.js";
 import { createServer, type Socket } from "node:net";
 
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -108,6 +109,42 @@ describe("CdpBrowserProvider: browser socket without HTTP discovery", () => {
     }
     await waitFor(() => expect(browser.activeConnectionCount()).toBe(0));
   });
+});
+
+it("detaches a screenshot without waiting for an unused domain to disable", async () => {
+  const browser = await startFakeCdpBrowser({
+    hangOnMethod: "Network.disable",
+  });
+  trackBrowser(browser);
+  const provider = new CdpBrowserProvider();
+  try {
+    const screenshot = await provider.captureScreenshot(
+      captureWebScreenshotInputSchema.parse({
+        cdp_endpoint: browser.browserWebSocketUrl,
+        target_id: "allowed-page",
+      }),
+    );
+    if (!screenshot.ok) throw screenshot.error;
+    expect(
+      browser.commands
+        .map(({ method }) => method)
+        .filter(
+          (method) =>
+            method.endsWith(".disable") || method === "Target.detachFromTarget",
+        ),
+    ).toEqual(["Page.disable", "Target.detachFromTarget"]);
+    expect(browser.activeConnectionCount()).toBe(1);
+
+    const targets = await provider.listTargets(
+      listBrowserTargetsInputSchema.parse({
+        cdp_endpoint: browser.browserWebSocketUrl,
+      }),
+    );
+    if (!targets.ok) throw targets.error;
+    expect(browser.openedConnectionCount()).toBe(1);
+  } finally {
+    await provider.close();
+  }
 });
 
 describe("CdpBrowserProvider: browser socket eviction and per-call scoping", () => {
@@ -452,11 +489,11 @@ const expectDiscoveryTimeout = async (
 ): Promise<void> => {
   const controller = new AbortController();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const owner = new CdpTargetSessionOwner();
   const opening = openCdpEndpoint(
     browserObservationEndpointSchema.parse(url),
     "list_browser_targets",
-    controller.signal,
-    50,
+    { owner, signal: controller.signal, discoveryTimeoutMs: 50 },
   );
   try {
     await reached.reached(opening, "discovery producer request");
@@ -477,6 +514,7 @@ const expectDiscoveryTimeout = async (
     controller.abort();
     vi.useRealTimers();
     await Promise.allSettled([opening]);
+    await owner.close();
   }
 };
 
@@ -503,12 +541,7 @@ describe("CdpBrowserProvider: browser socket discovery deadline", () => {
       socket.on("close", () => sockets.delete(socket));
       socket.once("data", () => sent.arrive());
     });
-    await new Promise<void>((resolve) =>
-      server.listen(0, "127.0.0.1", resolve),
-    );
-    const address = server.address();
-    if (address === null || typeof address === "string")
-      throw new Error("Expected a TCP listener address");
+    const address = await listenOnLoopback(server);
     onTestFinished(async () => {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -1079,7 +1112,6 @@ it("isolates concurrent target sessions on one shared browser socket when a shor
   trackBrowser(browser);
   const provider = new CdpBrowserProvider();
   const controller = new AbortController();
-  // Both peers stay held until the shorter screenshot call has detached.
   const observationHeld = phaseGate();
   const inspectionHeld = phaseGate();
   const releasePeers = () => {
@@ -1159,8 +1191,6 @@ it("isolates concurrent target sessions on one shared browser socket when a shor
         timestamp: 41,
       },
     });
-    // Round-trip over the shared WebSocket so both queued server frames are
-    // processed in FIFO order before releasing the held peer operations.
     const barrier = await provider.listTargets(
       listBrowserTargetsInputSchema.parse({
         cdp_endpoint: browser.browserWebSocketUrl,
@@ -1246,8 +1276,6 @@ it("reuses canonical browser sockets and keeps host and case-sensitive path iden
     ]),
   );
   const connect = CdpConnection.connect.bind(CdpConnection);
-  // Route the normalized identities to separate loopback listeners. This also
-  // lets the IPv6 identity be checked on hosts without IPv6 sockets.
   const dial = vi
     .spyOn(CdpConnection, "connect")
     .mockImplementation((url, ...rest) => {

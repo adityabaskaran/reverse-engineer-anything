@@ -1,10 +1,13 @@
+import { createDeferred } from "../../../tests/fixtures/deferred.js";
 import { failedInspectionDescriptor } from "../../../tests/fixtures/processInspectionCleanup.js";
 import { expect, it, vi } from "vitest";
 import { JavaScriptAnalysisWorker } from "./JavaScriptAnalysisWorker.js";
 import { javaScriptWorkerSource } from "../../../tests/fixtures/javascriptWorkerSource.js";
 import { AnalysisCancelledError } from "../../domain/analysisErrorCore.js";
+import { projectAnalysisError } from "../../domain/analysisErrorProjection.js";
 import { primaryAnalysisError } from "../../domain/analysisErrorBase.js";
 import { ProviderCleanupError } from "../../domain/providerCleanupError.js";
+import { PackagedDarwinHelperError } from "../../process/packagedDarwinHelper.js";
 import { DarwinProcessOwnershipInspectionError } from "../../process/DarwinProcessRunTokenReader.js";
 import { ExecFileOutputCancelledError } from "../../process/ExecFileOutput.js";
 import {
@@ -15,6 +18,90 @@ import * as ownership from "../../process/ProcessOwnershipObservation.js";
 import { releaseOwnedCleanup } from "../../../tests/support/cleanupRelease.js";
 
 const file = javaScriptWorkerSource("app.mjs", "export const observed = 1;");
+
+it("reports a broken packaged macOS reader with its own repair", async () => {
+  const failure = new PackagedDarwinHelperError(
+    "rea-process-token-reader",
+    new Error("missing execute permission"),
+  );
+  const prepare = vi
+    .spyOn(ownership, "prepareProcessOwnershipInspection")
+    .mockRejectedValue(failure);
+  const worker = new JavaScriptAnalysisWorker();
+  try {
+    const result = await worker.analyze(file, { nodes: 100, unknowns: 100 });
+    if (result.ok) throw new Error("Expected packaged reader failure");
+    expect(projectAnalysisError(result.error.error)).toMatchObject({
+      message: failure.message,
+      remediation: { action: failure.remediation },
+      details: { diagnostics: { stage: "ownership_preparation" } },
+    });
+  } finally {
+    prepare.mockRestore();
+    await worker.close();
+  }
+});
+
+it.each(["prepare", "launch"] as const)(
+  "reports the Swift prerequisite and compiler evidence at %s",
+  async (stage) => {
+    const compilerOutcome = {
+      outcome: "spawn_failed",
+      code: "ENOENT",
+      signal: null,
+      stderr: "swiftc unavailable",
+      stderrTruncated: false,
+      outputTruncated: false,
+      killed: false,
+    } as const;
+    const failure = new DarwinProcessOwnershipInspectionError(
+      "macOS process ownership helper compilation failed via xcrun",
+      {
+        compilerOutcome,
+        capturedOutput: {
+          stdout: "",
+          stderr: compilerOutcome.stderr,
+          truncated: false,
+          exit_code: null,
+          signal: null,
+        },
+      },
+    );
+    const fail = async () => {
+      throw failure;
+    };
+    const prepare = vi
+      .spyOn(ownership, "prepareProcessOwnershipInspection")
+      .mockImplementation(stage === "prepare" ? fail : async () => {});
+    const launcher = vi.fn(fail);
+    const worker = new JavaScriptAnalysisWorker(
+      { heapMb: 128, timeoutMs: 5_000 },
+      launcher,
+    );
+    try {
+      const result = await worker.analyze(file, { nodes: 100, unknowns: 100 });
+      if (result.ok) throw new Error("Expected preparation failure");
+      const error = result.error.error;
+      expect(projectAnalysisError(error)).toMatchObject({
+        code: "execution_failure",
+        message: failure.message,
+        remediation: { action: ownership.DARWIN_PROCESS_OWNERSHIP_REMEDIATION },
+        details: {
+          diagnostics: {
+            stage: "ownership_preparation",
+            compiler_outcome: compilerOutcome,
+            source_path: "process ownership inspection",
+          },
+        },
+      });
+      expect(error.capturedOutput?.stderr).toBe(compilerOutcome.stderr);
+      expect(launcher).toHaveBeenCalledTimes(stage === "prepare" ? 0 : 1);
+    } finally {
+      prepare.mockRestore();
+      await worker.close();
+    }
+  },
+);
 
 it.each(["prepare", "launch"] as const)(
   "uses owned cancellation facts at %s while preserving physical rejection",
@@ -259,33 +346,24 @@ it("joins a late inspection cleanup handoff before worker close completes", asyn
     {},
     { operation: "prepare_owned_process" },
   );
-  let acknowledgePreparation!: () => void;
-  const preparing = new Promise<void>((resolve) => {
-    acknowledgePreparation = resolve;
-  });
+  const preparing = createDeferred<void>();
   let rejectPreparation!: (cause: unknown) => void;
   const failure = new Promise<never>((_resolve, reject) => {
     rejectPreparation = reject;
   });
-  let acknowledgeRetry!: () => void;
-  const retrying = new Promise<void>((resolve) => {
-    acknowledgeRetry = resolve;
-  });
-  let releaseCleanup!: () => void;
-  const release = new Promise<void>((resolve) => {
-    releaseCleanup = resolve;
-  });
+  const retrying = createDeferred<void>();
+  const release = createDeferred<void>();
   const owner = {
     close: vi.fn(async () => {
-      acknowledgeRetry();
-      await release;
+      retrying.resolve();
+      await release.promise;
       releaseOwnedCleanup(cleanup);
     }),
   };
   const prepare = vi
     .spyOn(ownership, "prepareProcessOwnershipInspection")
     .mockImplementation(async () => {
-      acknowledgePreparation();
+      preparing.resolve();
       return failure;
     });
   const launcher = vi.fn(async () => {
@@ -298,7 +376,7 @@ it("joins a late inspection cleanup handoff before worker close completes", asyn
   let closing: Promise<void> | undefined;
   try {
     const analyzing = worker.analyze(file, { nodes: 100, unknowns: 100 });
-    await preparing;
+    await preparing.promise;
     let closed = false;
     closing = worker.close().then(() => {
       closed = true;
@@ -312,21 +390,21 @@ it("joins a late inspection cleanup handoff before worker close completes", asyn
         cleanupOwner: owner,
       }),
     );
-    await retrying;
+    await retrying.promise;
     const result = await analyzing;
     if (result.ok) throw new Error("Expected delayed inspection failure");
     expect(result.error.error.cleanupIncomplete).toBe(true);
     expect(result.error.error.cleanupResources).toContain("late-inspector");
     expect(primaryAnalysisError(result.error.error).cause).toBe(reason);
     expect(closed).toBe(false);
-    releaseCleanup();
+    release.resolve();
     await closing;
     expect(owner.close).toHaveBeenCalledOnce();
     expect(result.error.error.cleanupIncomplete).toBe(false);
     expect(launcher).not.toHaveBeenCalled();
   } finally {
     rejectPreparation(new Error("finish retained preparation"));
-    releaseCleanup();
+    release.resolve();
     prepare.mockRestore();
     await closing;
     await worker.close();

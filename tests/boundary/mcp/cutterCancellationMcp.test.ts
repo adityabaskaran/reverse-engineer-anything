@@ -1,5 +1,5 @@
+import { listenOnLoopback } from "../../support/listenOnLoopback.js";
 import { emptyCutterDiscovery } from "../../fixtures/cutterDiscovery.js";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { expect, it } from "vitest";
 import { phaseArrival, phaseGate } from "../../support/lifecycleHarness.js";
 import { chmod, rm, writeFile } from "node:fs/promises";
@@ -17,9 +17,8 @@ import { cutterDiscoveryLimitations } from "../../../src/domain/cutterDiscovery.
 import { toolContract } from "../../../src/contracts/toolContracts.js";
 import { cutterMcpServer } from "../../fixtures/debuggerMcp.js";
 import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
-import { createMcpSchemaValidation } from "../../fixtures/mcpSchemaValidation.js";
+import { linkFixtureClient } from "../../support/mcp/mcpFixture.js";
 
-// CutterBridgeClient's per-probe request deadline.
 const CUTTER_REQUEST_DEADLINE_MS = 25_000;
 
 it("propagates MCP cancellation into an active Cutter command", async () => {
@@ -54,16 +53,12 @@ it("propagates MCP cancellation into an active Cutter command", async () => {
     },
   });
   const server = cutterMcpServer("cutter-cancellation", service);
-  const client = new Client(
-    { name: "cutter-cancellation", version: "1" },
-    { jsonSchemaValidator: createMcpSchemaValidation() },
-  );
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
+  const client = await linkFixtureClient(server, {
+    name: "cutter-cancellation",
+    version: "1",
+  });
   const controller = new AbortController();
   try {
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
     const request = client.callTool(
       {
         name: "cutter_command",
@@ -86,7 +81,6 @@ it("propagates MCP cancellation into an active Cutter command", async () => {
 });
 
 it("shares one cleanup proof across concurrent Cutter MCP commands without BinarySession", async () => {
-  // Later confirmations wait on the same held proof without arriving first.
   const cleanupProof = phaseGate();
   let confirmations = 0;
   let dispatches = 0;
@@ -119,12 +113,10 @@ it("shares one cleanup proof across concurrent Cutter MCP commands without Binar
     },
   });
   const server = cutterMcpServer("cutter-cleanup-race", service);
-  const client = new Client(
-    { name: "cutter-cleanup-race", version: "1" },
-    { jsonSchemaValidator: createMcpSchemaValidation() },
-  );
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
+  const client = await linkFixtureClient(server, {
+    name: "cutter-cleanup-race",
+    version: "1",
+  });
   const call = (command: string) =>
     client.callTool({
       name: "cutter_command",
@@ -136,8 +128,6 @@ it("shares one cleanup proof across concurrent Cutter MCP commands without Binar
     });
   let pending: Promise<unknown>[] = [];
   try {
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
     expect((await call("lost response")).isError).toBe(true);
     const first = call("first queued command");
     const second = call("second queued command");
@@ -172,10 +162,7 @@ it("cancels active discovery sockets, stops queued probes and recovers on the sa
     socket.resume();
     if (connections === 8) probesConnected.arrive();
   });
-  await new Promise<void>((resolve) => peer.listen(0, "127.0.0.1", resolve));
-  const address = peer.address();
-  if (address === null || typeof address === "string")
-    throw new Error("Missing fixture port");
+  const address = await listenOnLoopback(peer);
   const paths: string[] = [];
   for (let index = 1; index <= 9; index++) {
     const session_id = `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`;
@@ -210,16 +197,12 @@ it("cancels active discovery sockets, stops queued probes and recovers on the sa
     }
   };
   const server = cutterMcpServer("cutter-discovery-cancel", service);
-  const client = new Client(
-    { name: "cutter-discovery-cancel", version: "1" },
-    { jsonSchemaValidator: createMcpSchemaValidation() },
-  );
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
+  const client = await linkFixtureClient(server, {
+    name: "cutter-discovery-cancel",
+    version: "1",
+  });
   const controller = new AbortController();
   try {
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
     const requested = performance.now();
     const request = client.callTool(
       { name: "list_cutter_sessions", arguments: {} },
@@ -230,7 +213,6 @@ it("cancels active discovery sockets, stops queued probes and recovers on the sa
     await expect(request).rejects.toThrow("selected discovery cancellation");
     await expect.poll(() => settled).toBe(true);
     await expect.poll(() => sockets.size).toBe(0);
-    // Probes the abort missed would still close at their own request deadline.
     expect(performance.now() - requested).toBeLessThan(
       CUTTER_REQUEST_DEADLINE_MS,
     );
@@ -313,26 +295,17 @@ it.skipIf(process.platform === "win32")(
       },
       true,
     );
-    await new Promise<void>((resolve) => peer.listen(0, "127.0.0.1", resolve));
-    const address = peer.address();
-    if (address === null || typeof address === "string")
-      throw new Error("Missing listener");
+    const address = await listenOnLoopback(peer);
     await writeDescriptor(directory, sessionId, address.port, token);
     const service = new CutterBridgeService(
       new CutterBridgeClient({ REA_CUTTER_BRIDGE_DIR: directory }),
     );
     const server = cutterMcpServer("cutter-generation-proof", service);
-    const client = new Client(
-      {
-        name: "cutter-generation-proof",
-        version: "1",
-      },
-      { jsonSchemaValidator: createMcpSchemaValidation() },
-    );
-    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const client = await linkFixtureClient(server, {
+      name: "cutter-generation-proof",
+      version: "1",
+    });
     try {
-      await server.connect(st);
-      await client.connect(ct);
       const invoke = () =>
         client.callTool({
           name: "cutter_command",

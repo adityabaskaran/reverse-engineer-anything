@@ -1,3 +1,4 @@
+import { createDeferred } from "../../fixtures/deferred.js";
 import {
   closeVerifierResources,
   withVerifierCleanup,
@@ -28,20 +29,19 @@ const closeWithLateBridge = async (
   mcp: Client,
   startBridge: () => ChildProcess,
 ): Promise<ChildProcess> => {
-  let closeStarted!: () => void;
-  const started = new Promise<void>((resolveStarted) => {
-    closeStarted = resolveStarted;
-  });
+  const started = createDeferred<void>();
   const closing = mcp.callTool(
     { name: "close_binary", arguments: {} },
-    { onprogress: () => closeStarted() },
+    { onprogress: () => started.resolve() },
   );
   let closeAcknowledged = false;
   return withVerifierCleanup(async () => {
-    await awaitAcknowledgement(started, closing, "late bridge close progress");
+    await awaitAcknowledgement(
+      started.promise,
+      closing,
+      "late bridge close progress",
+    );
     closeAcknowledged = true;
-    // A verified close may remove the socket before the fixture can poll it.
-    // The successful close and child exit establish the owned bridge outcome.
     const owned = startBridge();
     expect((await closing).isError).not.toBe(true);
     return owned;
@@ -55,9 +55,9 @@ const closeWithLateBridge = async (
   ]);
 };
 
-test.for(["target", "loader"] as const)(
+test.concurrent.for(["target", "loader"] as const)(
   "preserves a prepared target or refuses literal-unsafe %s before handoff",
-  async (source, { workspace, cli }) => {
+  async (source, { workspace, cli, onTestFinished: afterTest }) => {
     const target = workspace.path(
       source === "target" ? 'quoted"target' : "loader-target",
     );
@@ -91,7 +91,7 @@ test.for(["target", "loader"] as const)(
       { name: "hopper-literal-boundary", version: "1" },
       { jsonSchemaValidator: createMcpSchemaValidation() },
     );
-    onTestFinished(async () => {
+    afterTest(async () => {
       await closeVerifierResources([
         () => mcp.close(),
         () => transport.close(),
@@ -104,7 +104,6 @@ test.for(["target", "loader"] as const)(
       true,
     );
     if (source === "target") {
-      // The real Mach-O is copied to a prepared path; its original name stays valid.
       expect((await call("current_document")).isError).not.toBe(true);
       const runtime = dirname(await readFile(receipt, "utf8"));
       await access(runtime);
@@ -278,8 +277,6 @@ const prepareLateHandoff = async (
     REA_HOPPER_STARTUP_TIMEOUT_MS: String(startupTimeoutMs),
     REA_LOG_LEVEL: "silent",
   };
-  // Cold Swift preparation belongs in setup for this late-handoff scenario.
-  // The real subprocess will authenticate the same workspace-owned cache.
   const ownership = createSystemProcessOwnershipHost("darwin", environment);
   await withVerifierCleanup(
     () => ownership.prepare?.(),
@@ -288,9 +285,9 @@ const prepareLateHandoff = async (
   return { environment, mode, receipt, startupTimeoutMs };
 };
 
-test.for(["handoff", "not-found"] as const)(
+test.concurrent.for(["handoff", "not-found"] as const)(
   "retains ownership after %s and closes only a late bridge with matching run identity",
-  async (launchMode, { workspace }) => {
+  async (launchMode, { workspace, onTestFinished: afterTest }) => {
     const target = workspace.path("target");
     await copyFile("/usr/bin/true", target);
     const { environment, mode, receipt, startupTimeoutMs } =
@@ -307,13 +304,12 @@ test.for(["handoff", "not-found"] as const)(
     );
     const children: ChildProcess[] = [];
     let runtime: string | undefined;
-    onTestFinished(async () => {
+    afterTest(async () => {
       await closeVerifierResources([
         ...children.map((child) => () => stopProviderProcessFixture(child)),
         () => mcp.close(),
         () => transport.close(),
       ]);
-      // The parent remains owned until every child and transport closed.
       if (runtime !== undefined)
         await rm(runtime, { recursive: true, force: true });
     });
@@ -324,8 +320,6 @@ test.for(["handoff", "not-found"] as const)(
       true,
     );
     const initial = parseMcpToolError(await call("current_document"));
-    // Capture ownership evidence before result assertions so teardown retains
-    // the runtime even when the asserted failure stage regresses.
     const bootstrapPath = await readFile(receipt, "utf8").catch(
       (cause: unknown) => {
         throw new Error(
@@ -349,8 +343,6 @@ test.for(["handoff", "not-found"] as const)(
                 ? {
                     timeout_ms: startupTimeoutMs,
                     launcher: {
-                      // The receipt proves launch. The deadline snapshot may
-                      // precede delivery of the successful child exit event.
                       exit_code: expect.toSatisfy(
                         (exitCode: unknown) =>
                           exitCode === null || exitCode === 0,
@@ -374,8 +366,6 @@ test.for(["handoff", "not-found"] as const)(
     const status = z.object({
       result: z.object({
         provider_operation_health: z.object({
-          // A timeout observes incomplete startup; a failed launcher without
-          // confirmed ownership leaves the provider's state unknown.
           state: z.literal(
             launchMode === "handoff" ? "not_started" : "unknown",
           ),
@@ -384,8 +374,6 @@ test.for(["handoff", "not-found"] as const)(
       }),
     });
     status.parse((await call("binary_session")).structuredContent);
-    // A missing endpoint uses the full reconnect window. The not-found case
-    // exercises that outcome before both variants check live foreign bridges.
     if (launchMode === "not-found")
       expect(parseMcpToolError(await call("close_binary")).error.code).toBe(
         "cleanup_incomplete",

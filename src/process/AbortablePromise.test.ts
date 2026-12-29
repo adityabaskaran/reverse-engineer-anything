@@ -1,3 +1,4 @@
+import { createDeferred } from "../../tests/fixtures/deferred.js";
 import { expect, it } from "vitest";
 
 import { CallerAbort, cancelledBy } from "../domain/analysisErrorCore.js";
@@ -24,6 +25,20 @@ it("returns the pre-abort reason and still observes a producer rejection", async
   const waited = await waitForAbortable(rejected, AbortSignal.abort(reason));
 
   expect(waited).toEqual(new AbortedWait(reason));
-  // Give Node a turn to report a rejection if the waiter never observed it.
   await new Promise<void>((resolve) => setImmediate(resolve));
+});
+
+it("observes cancellation even when an earlier listener stops propagation", async () => {
+  const controller = new AbortController();
+  controller.signal.addEventListener(
+    "abort",
+    (event) => event.stopImmediatePropagation(),
+    { once: true },
+  );
+  const producer = createDeferred<string>();
+  const wait = waitForAbortable(producer.promise, controller.signal);
+  const reason = new Error("cancelled during wait");
+  controller.abort(reason);
+  producer.resolve("late");
+  expect(await wait).toEqual(new AbortedWait(reason));
 });

@@ -92,8 +92,6 @@ it.each([
     const base = 0x100000000n;
     const descriptor = 0x300;
     const slotCount = 20_001;
-    // Both controls have room for every serialized slot; only the class's
-    // declared metadata extent differs.
     const bytes = Buffer.alloc(descriptor + 52 + slotCount * 8);
     const u32 = (at: number, value: number) => bytes.writeUInt32LE(value, at);
     u32(0, 0xfeedfacf);
@@ -236,11 +234,11 @@ it("preserves a required conformance pointer's unknown reason", () => {
 it("counts examined slots and reports an unresolved async slot", () => {
   const result = objcSwiftMetadataSchema.parse({ db_save_result: null });
   const values = new Map<bigint, number>([
-    [0x200n, 0x80000010], // class descriptor with a vtable
-    [0x22cn, 0], // table offset
-    [0x230n, 2], // slot count
-    [0x21cn, 2], // descriptor positive words
-    [0x234n, 0x40], // async method flag
+    [0x200n, 0x80000010],
+    [0x22cn, 0],
+    [0x230n, 2],
+    [0x21cn, 2],
+    [0x234n, 0x40],
   ]);
   const vtables = createSwiftClassVtableDecoder({
     result,
@@ -288,6 +286,7 @@ it("counts examined slots and reports an unresolved async slot", () => {
     truncated: false,
     objcListScanTruncated: false,
     objcClassListScanTruncated: false,
+    classList: { examined: 0, unread: 0, unresolved: 0, truncated: false },
     fixups: {
       kind: "none",
       formats: [],
@@ -325,11 +324,11 @@ const witnessFixture = (
 ) => {
   const values = new Map<bigint, number>([
     [0x20cn, flags],
-    [0x500n, 3], // protocol descriptor kind
-    [0x800n, 0], // module context
-    [0x50cn, 0], // signature count
-    [0x510n, 1], // witness requirement count
-    [0x2b0n, 16], // nominal type descriptor kind
+    [0x500n, 3],
+    [0x800n, 0],
+    [0x50cn, 0],
+    [0x510n, 1],
+    [0x2b0n, 16],
   ]);
   if (witnessRequirement !== undefined) values.set(0x518n, witnessRequirement);
   const targets = new Map<bigint, bigint>([
@@ -351,9 +350,19 @@ const witnessFixture = (
   };
 };
 
-it("returns a located issue for an emitted unresolved witness slot", () => {
+const decodeWitness = (
+  { values, relative }: ReturnType<typeof witnessFixture>,
+  {
+    segments = [],
+    target,
+  }: {
+    readonly segments?: Parameters<
+      typeof decodeSwiftDispatchFacets
+    >[0]["segments"];
+    readonly target: (address: bigint) => bigint;
+  },
+) => {
   const result = objcSwiftMetadataSchema.parse({ db_save_result: null });
-  const { values, relative } = witnessFixture(0, 0x2b0n, 1);
   const budget: DispatchRecordBudget = {
     truncated: false,
     isFull: () => false,
@@ -364,15 +373,12 @@ it("returns a located issue for an emitted unresolved witness slot", () => {
   };
   const facts = decodeSwiftDispatchFacets({
     sections: [{ name: "__swift5_proto", address: 0x100n, size: 4 }],
-    segments: [],
+    segments,
     readers: {
       u32: (address) => values.get(address) ?? 0,
       i32: (address) => values.get(address) ?? 0,
-      pointer: (address) => (address === 0x380n ? 0x200n : 0x900n),
-      resolvePointer: (address) => ({
-        kind: "raw",
-        target: address === 0x380n ? 0x200n : 0x900n,
-      }),
+      pointer: target,
+      resolvePointer: (address) => ({ kind: "raw", target: target(address) }),
       string: (address) => (address === 0x600n ? "Proto" : "Widget"),
       location: swiftFixtureLocation,
       targetLocation: swiftFixtureLocation,
@@ -380,9 +386,15 @@ it("returns a located issue for an emitted unresolved witness slot", () => {
       offset: (address) => Number(address),
     },
     relative,
-
     budget,
     result,
+  });
+  return { result, facts };
+};
+
+it("returns a located issue for an emitted unresolved witness slot", () => {
+  const { result, facts } = decodeWitness(witnessFixture(0, 0x2b0n, 1), {
+    target: (address) => (address === 0x380n ? 0x200n : 0x900n),
   });
 
   expect(result.swift_dispatch_slots[0]?.decode.status).toBe("partial");
@@ -394,18 +406,7 @@ it("returns a located issue for an emitted unresolved witness slot", () => {
 });
 
 it("decodes a retroactive static witness slot when flags include retroactive bit 0x40", () => {
-  const result = objcSwiftMetadataSchema.parse({ db_save_result: null });
-  const { values, relative } = witnessFixture(0x48, 0x2a0n, 1);
-  const budget: DispatchRecordBudget = {
-    truncated: false,
-    isFull: () => false,
-    markTruncated: () => {
-      budget.truncated = true;
-    },
-    admit: () => true,
-  };
-  const facts = decodeSwiftDispatchFacets({
-    sections: [{ name: "__swift5_proto", address: 0x100n, size: 4 }],
+  const { result, facts } = decodeWitness(witnessFixture(0x48, 0x2a0n, 1), {
     segments: [
       {
         address: 0x900n,
@@ -414,25 +415,8 @@ it("decodes a retroactive static witness slot when flags include retroactive bit
         executable: true,
       },
     ],
-    readers: {
-      u32: (address) => values.get(address) ?? 0,
-      i32: (address) => values.get(address) ?? 0,
-      pointer: (address) => (address === 0x380n ? 0x200n : 0x900n),
-      resolvePointer: (address) => ({
-        kind: "raw",
-        target:
-          address === 0x2a0n ? 0x2b0n : address === 0x380n ? 0x200n : 0x900n,
-      }),
-      string: (address) => (address === 0x600n ? "Proto" : "Widget"),
-      location: swiftFixtureLocation,
-      targetLocation: swiftFixtureLocation,
-      evidence: swiftFixtureEvidence,
-      offset: (address) => Number(address),
-    },
-    relative,
-
-    budget,
-    result,
+    target: (address) =>
+      address === 0x2a0n ? 0x2b0n : address === 0x380n ? 0x200n : 0x900n,
   });
 
   expect(result.swift_conformances[0]).toMatchObject({
@@ -456,35 +440,8 @@ it("decodes a retroactive static witness slot when flags include retroactive bit
 });
 
 it("retains partial coverage for retroactive conformance when conditional requirement flags are set", () => {
-  const result = objcSwiftMetadataSchema.parse({ db_save_result: null });
-  const { values, relative } = witnessFixture(0x148, 0x2a0n);
-  const budget: DispatchRecordBudget = {
-    truncated: false,
-    isFull: () => false,
-    markTruncated: () => {},
-    admit: () => true,
-  };
-  const facts = decodeSwiftDispatchFacets({
-    sections: [{ name: "__swift5_proto", address: 0x100n, size: 4 }],
-    segments: [],
-    readers: {
-      u32: (address) => values.get(address) ?? 0,
-      i32: (address) => values.get(address) ?? 0,
-      pointer: () => 0n,
-      resolvePointer: (address) => ({
-        kind: "raw",
-        target: address === 0x2a0n ? 0x2b0n : 0x200n,
-      }),
-      string: (address) => (address === 0x600n ? "Proto" : "Widget"),
-      location: swiftFixtureLocation,
-      targetLocation: swiftFixtureLocation,
-      evidence: swiftFixtureEvidence,
-      offset: (address) => Number(address),
-    },
-    relative,
-
-    budget,
-    result,
+  const { result, facts } = decodeWitness(witnessFixture(0x148, 0x2a0n), {
+    target: (address) => (address === 0x2a0n ? 0x2b0n : 0x200n),
   });
 
   expect(result.swift_conformances[0]).toMatchObject({
@@ -523,6 +480,7 @@ describe("Swift vtable coverage facts: unsupported pointer fixup coverage", () =
       truncated: false,
       objcListScanTruncated: false,
       objcClassListScanTruncated: false,
+      classList: { examined: 0, unread: 0, unresolved: 0, truncated: false },
       fixups: {
         kind: "chained",
         formats: ["format-99"],

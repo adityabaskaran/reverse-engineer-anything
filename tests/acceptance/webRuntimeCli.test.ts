@@ -1,3 +1,4 @@
+import { listenOnLoopback } from "../support/listenOnLoopback.js";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
@@ -10,6 +11,7 @@ import { z } from "zod";
 import { parseEvidence } from "../../src/domain/evidence.js";
 import { webEventListenersSchema } from "../../src/domain/webEventListeners.js";
 import { startRuntimeBrowser } from "../fixtures/webRuntime.js";
+// distinct-adapter: CLI checks matching browser execution progress arming, canonical observation duration bounds, default native CDP composition and SIGINT cleanup. MCP boundary checks SDK schema advertisement, instrumentation effects, session-owned inline runtime evidence and provider progress for observe_web_execution.
 
 const entrypoint = fileURLToPath(
   new URL("../../scripts/rea.mjs", import.meta.url),
@@ -27,7 +29,6 @@ const executionProgress = z.object({
   }),
 });
 
-/** Buffer complete stderr lines so a progress event cannot borrow fields from another line. */
 const executionReadyReader = () => {
   let pending = "";
   return (chunk: string): boolean => {
@@ -37,7 +38,6 @@ const executionReadyReader = () => {
       try {
         return executionProgress.safeParse(JSON.parse(line)).success;
       } catch {
-        // Other stderr lines are not necessarily JSON progress events.
         return false;
       }
     });
@@ -260,11 +260,7 @@ it.each(cancellationCases)(
       sockets.add(socket);
       socket.once("close", () => sockets.delete(socket));
     });
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    const address = server.address();
-    if (address === null || typeof address === "string")
-      throw new Error("Expected a TCP loopback listener");
+    const address = await listenOnLoopback(server);
     const endpoint = `http://127.0.0.1:${String(address.port)}`;
     const contacted = once(server, "request");
 

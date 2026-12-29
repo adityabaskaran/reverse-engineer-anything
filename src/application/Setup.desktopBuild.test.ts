@@ -1,3 +1,4 @@
+import { createDeferred } from "../../tests/fixtures/deferred.js";
 import { describe, expect, it } from "vitest";
 
 import { createSupportedUbuntu, FakeSetupHost } from "./Setup.fixture.js";
@@ -8,7 +9,7 @@ import type {
   DesktopBuildSetupHost,
 } from "../ports/DesktopBuildHost.js";
 import type { SetupOptions, SetupProviderEnvironment } from "./SetupTypes.js";
-import { supportedClientRegistrationProfile } from "../../tests/fixtures/clientRegistrationProfile.js";
+import { setupClientAt } from "../../tests/fixtures/clientRegistrationProfile.js";
 
 const ARCHIVE = "/home/ada/.cache/rea/build-computer/rea-6.8.0.tar.xz";
 const SETTINGS = {
@@ -40,13 +41,7 @@ const desktopHost = (facts: Partial<DesktopBuildSetupFacts> = {}) => {
     },
   };
   const host = Object.assign(new FakeSetupHost("linux"), { desktopBuild });
-  host.clients = [
-    {
-      name: "claude_code",
-      registrationProfile: supportedClientRegistrationProfile("claude_code"),
-      configPath: "/claude.json",
-    },
-  ];
+  host.clients = [setupClientAt("claude_code", "/claude.json")];
   host.hopper = "/opt/hopper/bin/Hopper";
   host.skill = "unchanged";
   return { host, calls };
@@ -100,19 +95,13 @@ describe("desktop setup cancellation", () => {
       );
       const controller = new AbortController();
       const reason = new Error("stop setup");
-      let started!: () => void;
-      let finish!: () => void;
-      const began = new Promise<void>((resolve) => {
-        started = resolve;
-      });
-      const cleanup = new Promise<void>((resolve) => {
-        finish = resolve;
-      });
+      const began = createDeferred<void>();
+      const cleanup = createDeferred<void>();
       let closed = false;
       const effect = async (_path: string, signal?: AbortSignal) => {
         expect(signal).toBe(controller.signal);
-        started();
-        await cleanup;
+        began.resolve();
+        await cleanup.promise;
         return undefined;
       };
       Object.assign(
@@ -134,10 +123,10 @@ describe("desktop setup cancellation", () => {
         host,
       );
       void pending.catch(() => undefined);
-      await began;
+      await began.promise;
       controller.abort(reason);
       expect(closed).toBe(false);
-      finish();
+      cleanup.resolve();
       const failure: unknown = await pending.catch((cause: unknown) => cause);
       expect(failure).toBeInstanceOf(AnalysisCancelledError);
       expect(failure).toMatchObject({ cause: reason });

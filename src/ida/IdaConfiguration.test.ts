@@ -1,3 +1,4 @@
+import { createDeferred } from "../../tests/fixtures/deferred.js";
 import * as fs from "node:fs/promises";
 import { appendFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -17,7 +18,6 @@ const resourceScope: RetainedResourceScope = {
   retain: () => undefined,
   run: (operation) => operation(),
 };
-/** An attached registration names its upstream protocol. */
 const ATTACHED_REGISTRATION = JSON.stringify({
   command: "python",
   protocol: "native",
@@ -25,6 +25,24 @@ const ATTACHED_REGISTRATION = JSON.stringify({
 const read = (path: string) => readIdaConfiguration(path, { resourceScope });
 
 describe("IDA registration and MCP result boundaries", () => {
+  it("reports an invalid endpoint as a registration error without retaining URL credentials", async () => {
+    const path = join(
+      await createTestTempDirectory("rea-ida-config-"),
+      "mcp.json",
+    );
+    await writeFile(
+      path,
+      JSON.stringify({ url: "http://user:secret@[", protocol: "native" }),
+    );
+    const result = await readIdaConfiguration(path, { resourceScope });
+    expect(result).toMatchObject({
+      ok: false,
+      error: { message: expect.stringMatching(/url/i) },
+    });
+    if (!result.ok)
+      expect(JSON.stringify(result.error.cause)).not.toContain("secret");
+  });
+
   it("reuses a direct or upstream mcpServers registration with no installation", async () => {
     const root = await createTestTempDirectory("rea-ida-config-");
     const path = join(root, "mcp.json");
@@ -101,6 +119,44 @@ describe("IDA registration and MCP result boundaries", () => {
       error: { message: expect.stringContaining("64 KiB") },
     });
   });
+
+  it("accepts one leading UTF-8 signature and rejects any other", async () => {
+    const root = await createTestTempDirectory("rea-ida-config-");
+    const path = join(root, "mcp.json");
+    const signature = Buffer.from([0xef, 0xbb, 0xbf]);
+    const registration = (command: string) =>
+      Buffer.from(
+        JSON.stringify({ command, protocol: "native" }, null, 2).replaceAll(
+          "\n",
+          "\r\n",
+        ),
+      );
+    for (const [bytes, command] of [
+      [registration("python"), "python"],
+      [Buffer.concat([signature, registration("python")]), "python"],
+      [
+        Buffer.concat([signature, registration("E:/工具/idalib-mcp.exe")]),
+        "E:/工具/idalib-mcp.exe",
+      ],
+    ] as const) {
+      await writeFile(path, bytes);
+      expect(await read(path)).toMatchObject({ ok: true, value: { command } });
+    }
+    for (const bytes of [
+      Buffer.concat([signature, signature, registration("python")]),
+      Buffer.concat([
+        registration("python").subarray(0, 1),
+        signature,
+        registration("python").subarray(1),
+      ]),
+    ]) {
+      await writeFile(path, bytes);
+      expect(await read(path)).toMatchObject({
+        ok: false,
+        error: { message: expect.stringContaining("readable JSON") },
+      });
+    }
+  });
 });
 
 it("rejects registration growth beyond the byte limit after descriptor admission", async () => {
@@ -130,6 +186,8 @@ it.each([
   ["growth", "denied"],
   ["admission", "cancelled"],
   ["admission", "cancelled-and-denied"],
+  ["growth", "cancelled"],
+  ["growth", "cancelled-and-denied"],
 ] as const)(
   "keeps the 64 KiB rejection from the %s size check through a %s close",
   async (branch, closeOutcome) => {
@@ -306,19 +364,13 @@ describe("IDA registration descriptor ownership", () => {
     };
     const reason = new Error("cancel while closing IDA registration");
     const controller = new AbortController();
-    let entered!: () => void;
-    let release!: () => void;
-    const closeEntered = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const closeGate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const closeEntered = createDeferred<void>();
+    const closeGate = createDeferred<void>();
     const denial = new Error("descriptor close denied after cancellation");
     vi.spyOn(OwnedFileHandle.prototype, "close").mockImplementation(
       async function (this: OwnedFileHandle) {
-        entered();
-        await closeGate;
+        closeEntered.resolve();
+        await closeGate.promise;
         throw denial;
       },
     );
@@ -326,9 +378,9 @@ describe("IDA registration descriptor ownership", () => {
       resourceScope: owner,
       signal: controller.signal,
     });
-    await closeEntered;
+    await closeEntered.promise;
     controller.abort(reason);
-    release();
+    closeGate.resolve();
     const cancellation = await pending.then(
       () => undefined,
       (cause: unknown) => cause,

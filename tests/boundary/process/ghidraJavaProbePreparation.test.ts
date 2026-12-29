@@ -1,3 +1,4 @@
+import { createDeferred } from "../../fixtures/deferred.js";
 import { AnalysisError } from "../../../src/domain/analysisErrorBase.js";
 import { ProviderCleanupError } from "../../../src/domain/providerCleanupError.js";
 import { projectAnalysisError } from "../../../src/domain/analysisErrorProjection.js";
@@ -19,7 +20,6 @@ import { createTestTempDirectory } from "../../fixtures/temporaryDirectory.js";
 import { waitForProcessOwnershipInspection } from "../../../src/process/ProcessInspectionCancellation.js";
 import { releaseOwnedCleanup } from "../../support/cleanupRelease.js";
 
-// Long enough for an ordinary owned launch, short enough to keep the cold case quick.
 const PROBE_TIMEOUT_MS = 2_000;
 
 let inspectionResources = createInspectionResources();
@@ -29,10 +29,8 @@ afterEach(async () => {
   inspectionResources = createInspectionResources();
 });
 
-// Prepare the real inspector once; each case models its own first-time preparation.
 beforeAll(() => prepareProcessOwnershipInspection());
 
-/** Java-shaped Node command that records whether it was launched; not a JVM. */
 const writeJava = async () => {
   const home = await createTestTempDirectory("rea-java-preparation-");
   const launched = join(home, "launched");
@@ -65,7 +63,6 @@ it.runIf(process.platform === "darwin")(
     let cold = true;
     vi.spyOn(systemProcessOwnershipHost, "prepare").mockImplementation(
       async (signal) => {
-        // A cold Swift SDK cache makes the first preparation outlast the probe.
         if (cold) {
           await delay(PROBE_TIMEOUT_MS + 1_000, undefined, { signal });
           cold = false;
@@ -89,7 +86,6 @@ it.runIf(process.platform === "linux")(
   async () => {
     const java = await writeJava();
     vi.spyOn(systemProcessOwnershipHost, "prepare").mockImplementation(
-      // A stalled `ps` check has no time limit of its own.
       async (signal) => {
         await waitForProcessOwnershipInspection(60_000, signal);
       },
@@ -117,19 +113,16 @@ it.skipIf(process.platform === "win32")(
   async () => {
     const java = await writeJava();
     const controller = new AbortController();
-    let entered = (): void => undefined;
-    const preparing = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
+    const preparing = createDeferred<void>();
     vi.spyOn(systemProcessOwnershipHost, "prepare").mockImplementation(
       async (signal) => {
-        entered();
+        preparing.resolve();
         await waitForProcessOwnershipInspection(60_000, signal);
       },
     );
 
     const outcome = probe(java.command, controller.signal);
-    await preparing;
+    await preparing.promise;
     controller.abort();
     const result = await outcome;
 

@@ -1,3 +1,4 @@
+import { createDeferred } from "../../fixtures/deferred.js";
 import { createHash } from "node:crypto";
 import { stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -24,7 +25,6 @@ it.each(
     const mapping = join(dirname(apk), "mapping.txt");
     const mappingText = "example.Original -> fixture.Target:\n";
     await writeFile(mapping, mappingText);
-    // Resolve the actual APK admission before the descriptor seam is active.
     const target = await parseBinaryTarget(apk);
     if (!target.ok) throw target.error;
     const identity = await stat(mapping);
@@ -32,17 +32,9 @@ it.each(
     const deadline = new AbortController();
     const callerReason = { caller: "mapping cancellation during final close" };
     const deadlineReason = new Error("controlled mapping operation deadline");
-    let entered: () => void = () => {};
-    const closing = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    let release: () => void = () => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    // Also release the gate if an assertion or the enclosing test times out,
-    // so the fixture's provider shutdown can join the owned file operation.
-    onTestFinished(release);
+    const closing = createDeferred<void>();
+    const held = createDeferred<void>();
+    onTestFinished(() => held.resolve());
     const owners: OwnedFileHandle[] = [];
     let failClose = cleanupFails;
     const cleanupCause = new Error(
@@ -59,8 +51,8 @@ it.each(
           owners.length === 0
         ) {
           owners.push(this);
-          entered();
-          await held;
+          closing.resolve();
+          await held.promise;
         }
         if (
           observed.dev === identity.dev &&
@@ -70,8 +62,6 @@ it.each(
           throw cleanupCause;
         await originalClose.call(this);
       });
-    // Match the existing JADX startup deadline tests: control only the timer
-    // signal, while the real mapping reader, file and cleanup remain active.
     const clock = vi
       .spyOn(AbortSignal, "timeout")
       .mockReturnValueOnce(deadline.signal);
@@ -90,7 +80,7 @@ it.each(
         { signal: caller.signal },
       );
       await Promise.race([
-        closing,
+        closing.promise,
         pending.then(() => {
           throw new Error(
             "Mapping ended before its descriptor finalization checkpoint",
@@ -108,7 +98,7 @@ it.each(
       }
       expect(caller.signal.aborted).toBe(true);
       expect(deadline.signal.aborted).toBe(true);
-      release();
+      held.resolve();
       const result = await pending;
       if (result.ok)
         throw new Error(
@@ -150,7 +140,7 @@ it.each(
       expect(launches).toHaveLength(0);
     } finally {
       failClose = false;
-      release();
+      held.resolve();
       caller.abort("test cleanup");
       deadline.abort("test cleanup");
       try {

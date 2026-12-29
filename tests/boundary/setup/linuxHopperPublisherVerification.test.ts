@@ -1,3 +1,4 @@
+import { createDeferred } from "../../fixtures/deferred.js";
 import { linuxHopperReleaseCacheDirectory } from "../../../src/application/LinuxHopperCacheDirectory.js";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -56,7 +57,6 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** Real native archives and cryptography; substitute only the test publisher identity. */
 const fixture = async (family: "deb" | "arch" = "deb") => {
   const directory = await createTestTempDirectory("rea-linux-publisher-");
   const packageRoot = join(directory, "package-root");
@@ -413,8 +413,6 @@ describe("Linux signed package retention boundary", () => {
         expect(Object.hasOwn(cached.release, "__proto__")).toBe(true);
         expect(cached.release["__proto__"]).toEqual(vendor);
         await f.publisher.close();
-        // A new instance alone still shares process-local cryptographic proofs.
-        // Reload the owner and assert actual PGP and native payload inspection.
         vi.resetModules();
         const coldSignatures =
           await import("../../../src/process/DetachedPgpSignature.js");
@@ -521,8 +519,6 @@ linux.each([
       ok: false,
     });
     expect(network).not.toHaveBeenCalled();
-    // An explicitly approved fresh package can repair this entry while
-    // preserving the original evidence and keeping ordinary reads strict.
     expect(
       await f.publisher.retainVerifiedArchive(verifiedArchive, f.archive),
     ).toEqual({ ok: true, value: undefined });
@@ -603,15 +599,12 @@ linux.each([false, true])(
         }),
       ]);
       expect(ready).toEqual({ held: true });
-      let notifyBusy: (() => void) | undefined;
-      const busy = new Promise<void>((resolve) => {
-        notifyBusy = resolve;
-      });
+      const busy = createDeferred<void>();
       const acquire = leases.acquireHopperReleaseCacheLease;
       vi.spyOn(leases, "acquireHopperReleaseCacheLease").mockImplementation(
         async (input) => {
           const observed = await acquire(input);
-          if (!observed.acquired) notifyBusy?.();
+          if (!observed.acquired) busy.resolve();
           return observed;
         },
       );
@@ -621,7 +614,7 @@ linux.each([false, true])(
         controller.signal,
       );
       await Promise.race([
-        busy,
+        busy.promise,
         retention.then(() => {
           throw new Error("Retention bypassed the other process's cache lease");
         }),
@@ -782,7 +775,6 @@ linux(
       ).toMatchObject({
         ok: false,
         error: {
-          // The signature verified; only the feed's launcher digest differs.
           reason: "launcher_digest_mismatch",
           message: expect.stringContaining(f.release.main_exe_hash),
         },

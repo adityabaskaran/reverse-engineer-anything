@@ -25,7 +25,7 @@ import {
   functionDossierFixture,
   functionSnapshotFixture,
 } from "./functionDossierEvidence.fixture.js";
-import { verifyReconstruction } from "./reconstructionVerification.js";
+import { verifyReconstruction } from "../../tests/support/verifyReconstruction.js";
 const dossier = jsonValueSchema.parse(
   functionDossierFixture("return 0;", "0x1000", []),
 );
@@ -140,7 +140,6 @@ const admittedVerification = (
   sources: readonly Evidence[] = [left, right],
   dimension = "pseudocode",
 ) => {
-  // Admission controls use newly hashed Evidence and a valid bundle, not a stale digest.
   expect(parseEvidence(evidence)).toEqual(evidence);
   const bundle = createEvidenceBundle([...sources, evidence]);
   expect(parseEvidenceBundle(bundle)).toEqual(bundle);
@@ -331,26 +330,19 @@ describe("historical calls-only reconstruction changes", () => {
 describe("function reconstruction call coverage", () => {
   it("preserves complete call diagnostics while passing equal call claims", () => {
     const diagnostic = "Indirect calls remain unresolved.";
-    const leftWithDiagnostic = source("a", {
-      relationshipCoverage: {
-        status: "complete",
-        diagnostics: [diagnostic],
-        discovery: {
-          callers: { status: "complete" },
-          callees: { status: "complete" },
+    const sourceWithDiagnostic = (digit: string) =>
+      source(digit, {
+        relationshipCoverage: {
+          status: "complete",
+          diagnostics: [diagnostic],
+          discovery: {
+            callers: { status: "complete" },
+            callees: { status: "complete" },
+          },
         },
-      },
-    });
-    const rightWithDiagnostic = source("b", {
-      relationshipCoverage: {
-        status: "complete",
-        diagnostics: [diagnostic],
-        discovery: {
-          callers: { status: "complete" },
-          callees: { status: "complete" },
-        },
-      },
-    });
+      });
+    const leftWithDiagnostic = sourceWithDiagnostic("a");
+    const rightWithDiagnostic = sourceWithDiagnostic("b");
     const observed = compareFunctions(
       functionSnapshotFixture(leftWithDiagnostic),
       functionSnapshotFixture(rightWithDiagnostic),

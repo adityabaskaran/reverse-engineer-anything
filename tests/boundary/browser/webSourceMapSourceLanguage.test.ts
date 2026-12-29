@@ -1,5 +1,5 @@
+import { listenOnLoopback } from "../../support/listenOnLoopback.js";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
 import { createServer } from "node:http";
 
 import { expect, it } from "vitest";
@@ -115,7 +115,6 @@ it("selects the language of HTTP map originals and retains exact URLs and depend
     names: [],
     sources: declarations.map(({ path }) => path),
     sourcesContent: declarations.map(({ content }) => content),
-    // One generated line per source, with the source index advancing each time.
     mappings: `AAAA${";ACAA".repeat(declarations.length - 1)}`,
   });
   const requests: string[] = [];
@@ -124,12 +123,7 @@ it("selects the language of HTTP map originals and retains exact URLs and depend
     response.writeHead(200, { "content-type": "application/json" }).end(text);
   });
   try {
-    const listening = once(server, "listening");
-    server.listen(0, "127.0.0.1");
-    await listening;
-    const address = server.address();
-    if (address === null || typeof address === "string")
-      throw new TypeError("Expected TCP listener");
+    const address = await listenOnLoopback(server);
     const origin = `http://127.0.0.1:${String(address.port)}`;
     const url = `${origin}/maps/app.js.map`;
     const result = await fetchWebSourceMapsOk(

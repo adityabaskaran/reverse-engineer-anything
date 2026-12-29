@@ -1,3 +1,4 @@
+import { createDeferred } from "../fixtures/deferred.js";
 import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
@@ -7,8 +8,6 @@ import { buildManagedPeFixture } from "../../src/dotnet/ManagedPe.fixture.js";
 import { awaitAcknowledgement } from "../fixtures/lifecycleAcknowledgement.js";
 import { workspaceCliTest } from "../support/cli/workspaceCliFixture.js";
 
-// Only the encoder's document size and one admitted I/O completion are
-// controlled. The real dispatcher owns signals, stdout and staged resources.
 const stagingHook = (phase: "stage" | "delivery" | "cleanup") =>
   `data:text/javascript,${encodeURIComponent(`
 import fs from "node:fs/promises";
@@ -75,10 +74,7 @@ workspaceCliTest.skipIf(!["linux", "darwin"].includes(process.platform)).for(
     const temporary = join(workspace.root, "temporary");
     await writeFile(target, buildManagedPeFixture());
     await mkdir(temporary);
-    let acknowledgePhase!: () => void;
-    const phaseAcknowledged = new Promise<void>((resolve) => {
-      acknowledgePhase = resolve;
-    });
+    const phaseAcknowledged = createDeferred<void>();
     const child = processes.spawn(
       process.execPath,
       [
@@ -100,7 +96,8 @@ workspaceCliTest.skipIf(!["linux", "darwin"].includes(process.platform)).for(
     });
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString();
-      if (stderr.includes(`REA_TOON_PHASE:${phase}\n`)) acknowledgePhase();
+      if (stderr.includes(`REA_TOON_PHASE:${phase}\n`))
+        phaseAcknowledged.resolve();
     });
     const closed = new Promise<{
       code: number | null;
@@ -111,7 +108,7 @@ workspaceCliTest.skipIf(!["linux", "darwin"].includes(process.platform)).for(
     });
     try {
       await awaitAcknowledgement(
-        phaseAcknowledged,
+        phaseAcknowledged.promise,
         closed,
         `TOON ${phase} phase`,
       );
@@ -127,7 +124,6 @@ workspaceCliTest.skipIf(!["linux", "darwin"].includes(process.platform)).for(
         expect(bytes).toBeGreaterThan(0);
         expect(bytes).toBeLessThan(24 * (65536 + 1));
       }
-      // Cleanup starts only after the full controlled document was delivered.
       if (phase === "cleanup") expect(bytes).toBe(24 * (65536 + 1));
     } finally {
       if (!child.stdin.destroyed) child.stdin.end("release");

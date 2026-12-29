@@ -1,3 +1,4 @@
+import { createDeferred } from "../../fixtures/deferred.js";
 import {
   mkdir,
   lstat as fsLstat,
@@ -217,7 +218,6 @@ it("preserves Git metadata cleanup failure and the completed source read", async
 it.each([
   { read: "loose", close: "loose", code: "EIO" },
   { read: "packed", close: "packed", code: "EIO" },
-  // A directory-shaped candidate is skipped, so the next probe can also fail.
   { read: "packed", close: "loose", code: "EISDIR" },
 ] as const)(
   "keeps the $read ref $code primary and retains $close ref cleanup",
@@ -276,9 +276,9 @@ it.each([
       });
       expect(readAttempted).toBe(true);
       const failure = result.error.cause;
-      if (
-        !(failure instanceof Error && failure.cause instanceof AggregateError)
-      )
+      if (!(
+        failure instanceof Error && failure.cause instanceof AggregateError
+      ))
         throw new Error("Expected the Git metadata failure aggregate");
       expect(failure.cause.cause).toBe(readFailure);
       expect(result.error.message).toContain(readFailure.message);
@@ -365,7 +365,6 @@ it.each([
       const flags = args[1];
       if (typeof flags !== "number")
         throw new Error("Expected numeric regular-file admission flags");
-      // Preserve admission flags; neither O_TRUNC nor a write is used.
       const handle = await actual.open(
         args[0],
         flags | constants.O_WRONLY,
@@ -540,26 +539,20 @@ it("preserves physical Git failure and exact cancellation across parallel traver
   const controller = new AbortController();
   const reason = { caller: "cancel while Git metadata fails" };
   const physical = Object.assign(new Error("HEAD read EIO"), { code: "EIO" });
-  let entered!: () => void;
-  let release!: () => void;
-  const opendirEntered = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
+  const opendirEntered = createDeferred<void>();
+  const gate = createDeferred<void>();
   opendirMock.mockImplementation(async (...args) => {
-    entered();
-    await gate;
+    opendirEntered.resolve();
+    await gate.promise;
     return actual.opendir(...args);
   });
   openMock.mockImplementation(async (...args) => {
     const handle = await actual.open(...args);
     if (resolve(String(args[0])) === resolve(head))
       vi.spyOn(handle, "read").mockImplementation(async () => {
-        await opendirEntered;
+        await opendirEntered.promise;
         controller.abort(reason);
-        release();
+        gate.resolve();
         throw physical;
       });
     return handle;
@@ -574,7 +567,7 @@ it("preserves physical Git failure and exact cancellation across parallel traver
     expect(result.error.secondaryCancellation?.cause).toBe(reason);
     expect(((result.error.cause as Error).cause as Error).cause).toBe(physical);
   } finally {
-    release();
+    gate.resolve();
     await resources.close();
   }
 });

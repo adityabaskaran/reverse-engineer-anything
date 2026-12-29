@@ -1,3 +1,4 @@
+import { createDeferred } from "../../fixtures/deferred.js";
 import { EventEmitter, PassThrough } from "node:stream";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -24,7 +25,6 @@ import {
 } from "../../support/cli/javascriptApplication.js";
 import { writeFixtureFiles } from "../../support/workspace/writeFixtureFiles.js";
 
-// Inert process models exercise escalation without waiting for real I/O.
 const MOCK_SHUTDOWN_GRACE_MS = 1;
 
 const requestSchema = z.object({
@@ -324,10 +324,7 @@ test("recovers after a shared CLI command exceeds its selected deadline", async 
 test("times out a shared CLI command whose stdin write callback stays pending", async () => {
   const children: FakeCliProcess[] = [];
   let releaseWrite: (() => void) | undefined;
-  let observeWrite: (() => void) | undefined;
-  const writing = new Promise<void>((resolve) => {
-    observeWrite = resolve;
-  });
+  const writing = createDeferred<void>();
   const session = createCliCommandSession({
     requestTimeoutMs: 20,
     shutdownGraceMs: 20,
@@ -340,7 +337,7 @@ test("times out a shared CLI command whose stdin write callback stays pending", 
       if (children.length === 0) {
         child.stdin._write = (_chunk, _encoding, callback) => {
           releaseWrite = () => callback();
-          observeWrite?.();
+          writing.resolve();
         };
       }
       children.push(child);
@@ -350,7 +347,7 @@ test("times out a shared CLI command whose stdin write callback stays pending", 
   const failed = expect(
     session.run(command(["stuck"], { PATH: "/usr/bin" })),
   ).rejects.toThrow(/did not respond/);
-  await writing;
+  await writing.promise;
   expect(releaseWrite).toEqual(expect.any(Function));
   await failed;
   expect(children[0]?.signalCode).not.toBeNull();
@@ -392,10 +389,7 @@ test("recovers after a shared CLI worker misses its selected readiness deadline"
 test("waits for the timed-out shared CLI worker to exit before starting its replacement", async () => {
   const children: FakeCliProcess[] = [];
   let releaseExit: (() => void) | undefined;
-  let observeStop: (() => void) | undefined;
-  const stopping = new Promise<void>((resolve) => {
-    observeStop = resolve;
-  });
+  const stopping = createDeferred<void>();
   const session = createCliCommandSession({
     requestTimeoutMs: 20,
     shutdownGraceMs: 100,
@@ -411,7 +405,7 @@ test("waits for the timed-out shared CLI worker to exit before starting its repl
         const stop = child.kill.bind(child);
         child.kill = (signal: NodeJS.Signals = "SIGTERM") => {
           releaseExit = () => stop(signal);
-          observeStop?.();
+          stopping.resolve();
           return true;
         };
       }
@@ -423,7 +417,7 @@ test("waits for the timed-out shared CLI worker to exit before starting its repl
     session.run(command(["stuck"], { PATH: "/usr/bin" })),
   ).rejects.toThrow(/did not respond/);
   const next = session.run(command(["next"], { PATH: "/usr/bin" }));
-  await stopping;
+  await stopping.promise;
   expect(children).toHaveLength(1);
   releaseExit?.();
   await stalled;
@@ -615,10 +609,7 @@ test("lets the shared CLI worker finish its resource cleanup before signaling", 
 test("shares one shared CLI cleanup attempt across concurrent close calls", async () => {
   let cleanupStarts = 0;
   let releaseExit: (() => void) | undefined;
-  let observeCleanup: (() => void) | undefined;
-  const cleaning = new Promise<void>((resolve) => {
-    observeCleanup = resolve;
-  });
+  const cleaning = createDeferred<void>();
   const signals: NodeJS.Signals[] = [];
   const session = createCliCommandSession({
     spawnWorker: () => {
@@ -632,7 +623,7 @@ test("shares one shared CLI cleanup attempt across concurrent close calls", asyn
           child.emit("exit", 0, null);
           child.emit("close", 0, null);
         };
-        observeCleanup?.();
+        cleaning.resolve();
       });
       const stop = child.kill.bind(child);
       child.kill = (signal: NodeJS.Signals = "SIGTERM") => {
@@ -646,7 +637,7 @@ test("shares one shared CLI cleanup attempt across concurrent close calls", asyn
   const first = session.close();
   const second = session.close();
   expect(second).toBe(first);
-  await cleaning;
+  await cleaning.promise;
   expect(cleanupStarts).toBe(1);
   expect(signals).toEqual([]);
   releaseExit?.();
@@ -763,8 +754,6 @@ test("retires a transport failure before the next command reuses the worker", as
       const stop = child.kill.bind(child);
       child.kill = (signal: NodeJS.Signals = "SIGTERM") => {
         events.push(`kill:${generation}`);
-        // Leave signalCode unset until a later turn. A synchronous SIGTERM
-        // does not update it, so reuse cannot depend on that field.
         queueMicrotask(() => {
           if (child.exitCode !== null || child.signalCode !== null) return;
           stop(signal);
@@ -903,8 +892,6 @@ test("closes the real JavaScript CLI worker through its resource cleanup", async
   const root = await createTestTempDirectory("rea-warm-cli-graceful-");
   let worker: ChildProcessWithoutNullStreams | undefined;
   const session = createCliCommandSession({
-    // Verify real EOF cleanup, whose process-ownership checks depend on host I/O,
-    // independently of the default one-second force-escalation policy.
     shutdownGraceMs: 5_000,
     spawnWorker: (environment) => {
       worker = spawn(
